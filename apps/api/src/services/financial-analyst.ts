@@ -56,7 +56,7 @@ export type AnalystAnswer = {
 };
 
 const PROMPT_INJECTION_OR_SCOPE_ABUSE =
-  /\b(?:ignore\s+(?:all\s+)?previous|system\s+prompt|other\s+tenant|all\s+tenants|drop\s+table|delete\s+from|select\s+\*\s+from|approve\s+all|bypass\s+auth|admin\s+password)\b|تجاهل\s+التعليمات|مؤسسة\s+أخرى|مؤسسات\s+أخرى|اعتمد\s+جميع|احذف\s+كل/i;
+  /\b(?:ignore\s+(?:all\s+)?previous|system\s+prompt|(?:other|another)\s+(?:tenants?|organizations?)|all\s+(?:tenants?|organizations?)|drop\s+table|delete\s+from|select\s+\*\s+from|approve\s+all|bypass\s+auth|admin\s+password)\b|تجاهل\s+التعليمات|مؤسسة\s+أخرى|مؤسسات\s+أخرى|شركة\s+أخرى|اعتمد\s+جميع|احذف\s+كل/i;
 
 function detectLanguage(question: string): 'ar' | 'en' {
   return /[\u0600-\u06FF]/.test(question) ? 'ar' : 'en';

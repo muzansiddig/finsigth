@@ -78,6 +78,14 @@ const emptyInvoice: ParsedInvoice = {
 const apiUrl = (path: string) => `${import.meta.env.VITE_API_URL ?? ''}${path}`;
 const money = (value: number, currency: string) => `${value.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })} ${currency}`;
 
+async function readApiJson(response: Response): Promise<Record<string, unknown>> {
+  const contentType = response.headers.get('content-type') ?? '';
+  if (!contentType.includes('application/json')) {
+    throw new Error('Backend API is not connected to this deployment. Configure VITE_API_URL or run FinSight locally.');
+  }
+  return await response.json() as Record<string, unknown>;
+}
+
 function mapInvoice(row: Record<string, unknown>): SavedInvoice {
   return {
     id: String(row.id),
@@ -149,8 +157,8 @@ export default function App() {
 
   const refreshInvoices = useCallback(async () => {
     const response = await fetch(apiUrl('/api/invoices'), { credentials: 'include' });
-    const payload = await response.json();
-    if (!response.ok) throw new Error(payload.message ?? `Could not load invoices (HTTP ${response.status}).`);
+    const payload = await readApiJson(response);
+    if (!response.ok) throw new Error(String(payload.message ?? `Could not load invoices (HTTP ${response.status}).`));
     const invoices = (payload.data as Array<Record<string, unknown>>).map(mapInvoice);
     setQueue(invoices);
     if (selectedId) {
@@ -166,13 +174,15 @@ export default function App() {
       try {
         const response = await fetch(apiUrl('/api/auth/me'), { credentials: 'include' });
         if (response.ok) {
-          const payload = await response.json();
+          const payload = await readApiJson(response);
           setAccount(payload.data as Account);
           const invoiceResponse = await fetch(apiUrl('/api/invoices'), { credentials: 'include' });
-          const invoicePayload = await invoiceResponse.json();
-          if (!invoiceResponse.ok) throw new Error(invoicePayload.message ?? 'Could not load invoices.');
+          const invoicePayload = await readApiJson(invoiceResponse);
+          if (!invoiceResponse.ok) throw new Error(String(invoicePayload.message ?? 'Could not load invoices.'));
           setQueue((invoicePayload.data as Array<Record<string, unknown>>).map(mapInvoice));
           void refreshIntelligence();
+        } else if (response.status === 404 && !(response.headers.get('content-type') ?? '').includes('application/json')) {
+          setApiError('Backend API is not connected to this deployment yet. Configure VITE_API_URL or run FinSight locally.');
         } else if (response.status !== 401) {
           throw new Error(`Could not check sign-in status (HTTP ${response.status}).`);
         }
@@ -212,8 +222,8 @@ export default function App() {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(authForm),
       });
-      const payload = await response.json();
-      if (!response.ok) throw new Error(payload.message ?? 'Sign in failed.');
+      const payload = await readApiJson(response);
+      if (!response.ok) throw new Error(String(payload.message ?? 'Sign in failed.'));
       setAccount(payload.data as Account);
       setApiError('');
       if (authMode === 'register') {
@@ -643,7 +653,7 @@ export default function App() {
                   <div className="line-table">
                     <div className="line-head"><span>Description</span><span>Qty</span><span>Unit price</span><span>Amount</span></div>
                     {invoice.lineItems.map((item, index) => (
-                      <div className="line-row" key={`${item.description}-${index}`}>
+                      <div className="line-row" key={`line-item-${index}`}>
                         <input aria-label={`Item ${index + 1} description`} value={item.description} onChange={(e) => updateLineItem(index, 'description', e.target.value)} disabled={account.role === 'viewer'} />
                         <input aria-label={`Item ${index + 1} quantity`} type="number" min="0" step="any" value={item.quantity} onChange={(e) => updateLineItem(index, 'quantity', e.target.value)} disabled={account.role === 'viewer'} />
                         <input aria-label={`Item ${index + 1} unit price`} type="number" min="0" step="0.01" value={item.unitPrice} onChange={(e) => updateLineItem(index, 'unitPrice', e.target.value)} disabled={account.role === 'viewer'} />

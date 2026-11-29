@@ -7,7 +7,7 @@
     "dev": "tsx watch src/index.ts",
     "build": "tsc -p tsconfig.json",
     "start": "node dist/index.js",
-    "test": "node --import tsx --test src/app.test.ts src/db/repository.integration.test.ts src/services/invoice-validation.test.ts src/services/auth.test.ts src/services/ocr-provider.test.ts src/services/invoice-extraction.test.ts src/services/financial-intelligence.test.ts src/services/cashflow-simulator.test.ts src/services/financial-analyst.test.ts src/services/three-way-matching.test.ts src/services/security-and-export.test.ts",
+    "test": "node --import tsx --test src/app.test.ts src/db/repository.integration.test.ts src/services/invoice-validation.test.ts src/services/auth.test.ts src/services/ocr-provider.test.ts src/services/invoice-extraction.test.ts src/services/financial-intelligence.test.ts src/services/cashflow-simulator.test.ts src/services/financial-analyst.test.ts src/services/three-way-matching.test.ts src/services/security-and-export.test.ts src/qa/independent-qa.test.ts",
     "db:generate": "drizzle-kit generate",
     "db:migrate": "drizzle-kit migrate",
     "db:push": "drizzle-kit push",
