@@ -1,6 +1,5 @@
 import cors from 'cors';
 import { randomUUID } from 'node:crypto';
-import { mkdir, readFile, unlink, writeFile } from 'node:fs/promises';
 import { resolve, win32 } from 'node:path';
 import express, { type Request, type Response } from 'express';
 import multer from 'multer';
@@ -25,8 +24,43 @@ import {
   verifyPassword,
 } from './services/auth.js';
 import { validateInvoice } from './services/invoice-validation.js';
-import { extractInvoiceCandidate } from './services/invoice-extraction.js';
+import {
+  createExtractionProviderFromEnv,
+  ExtractionProviderError,
+  type ExtractionProvider,
+} from './services/extraction-provider.js';
+import {
+  buildFinancialIntelligenceOverview,
+  buildVendorProfiles,
+  detectDuplicateCandidates,
+  detectFinancialAnomalies,
+} from './services/financial-intelligence.js';
+import {
+  analystQuerySchema,
+  answerFinancialQuestion,
+} from './services/financial-analyst.js';
+import {
+  buildCashFlowForecast,
+  runWhatIfSimulation,
+  whatIfSimulationInputSchema,
+} from './services/cashflow-simulator.js';
 import { LocalOcrProvider, OcrProviderError, type OcrProvider } from './services/ocr-provider.js';
+import {
+  createStorageProviderFromEnv,
+  type DocumentStorageProvider,
+} from './services/storage-provider.js';
+import { DocumentProcessingQueue } from './services/document-queue.js';
+import {
+  exportInvoicesToCsv,
+  queryInvoices,
+  SlidingWindowRateLimiter,
+} from './services/security-and-export.js';
+import {
+  buildFinancialEvidenceGraph,
+  evaluateThreeWayMatching,
+  goodsReceiptInputSchema,
+  purchaseOrderInputSchema,
+} from './services/three-way-matching.js';
 
 const MAX_DOCUMENT_BYTES = 12 * 1024 * 1024;
 const acceptedContentTypes = new Set([
@@ -76,11 +110,19 @@ export function createApp(options: {
   allowedOrigins?: string[];
   secureCookies?: boolean;
   ocrProvider?: OcrProvider;
+  extractionProvider?: ExtractionProvider;
+  storageProvider?: DocumentStorageProvider;
+  documentQueue?: DocumentProcessingQueue;
+  authRateLimiter?: SlidingWindowRateLimiter;
 } = {}) {
   const app = express();
   const uploadDirectory = options.uploadDirectory ?? process.env.UPLOAD_DIR ?? resolve(process.cwd(), 'uploads');
   const store = options.store ?? postgresStore;
   const ocrProvider = options.ocrProvider ?? new LocalOcrProvider();
+  const extractionProvider = options.extractionProvider ?? createExtractionProviderFromEnv();
+  const storageProvider = options.storageProvider ?? createStorageProviderFromEnv(uploadDirectory);
+  const documentQueue = options.documentQueue ?? new DocumentProcessingQueue();
+  const authRateLimiter = options.authRateLimiter ?? new SlidingWindowRateLimiter(60, 60_000);
   const sessionSecret = validateSessionSecret(options.sessionSecret ?? process.env.SESSION_SECRET);
   const allowedOrigins = new Set(options.allowedOrigins ?? [
     process.env.WEB_ORIGIN ?? 'http://localhost:5173',
@@ -179,7 +221,18 @@ export function createApp(options: {
     }
   });
 
+  function enforceAuthRateLimit(req: Request, res: Response, bucket: string): boolean {
+    const decision = authRateLimiter.check(`${bucket}:${req.ip ?? 'local'}`);
+    if (!decision.allowed) {
+      res.setHeader('Retry-After', String(decision.retryAfterSeconds));
+      res.status(429).json({ ok: false, message: 'Too many authentication attempts. Please try again shortly.' });
+      return false;
+    }
+    return true;
+  }
+
   app.post('/api/auth/register', async (req: Request, res: Response, next) => {
+    if (!enforceAuthRateLimit(req, res, 'register')) return;
     const parsed = registrationSchema.safeParse(req.body);
     if (!parsed.success) {
       return res.status(400).json({ ok: false, message: 'Invalid registration details.', errors: parsed.error.flatten() });
@@ -206,6 +259,7 @@ export function createApp(options: {
   });
 
   app.post('/api/auth/login', async (req: Request, res: Response, next) => {
+    if (!enforceAuthRateLimit(req, res, 'login')) return;
     const parsed = loginSchema.safeParse(req.body);
     if (!parsed.success) return res.status(400).json({ ok: false, message: 'Invalid login details.' });
     try {
@@ -298,8 +352,11 @@ export function createApp(options: {
 
     const id = randomUUID();
     try {
-      await mkdir(uploadDirectory, { recursive: true });
-      await writeFile(resolve(uploadDirectory, id), req.file.buffer, { flag: 'wx', mode: 0o600 });
+      await storageProvider.put({
+        key: id,
+        contents: req.file.buffer,
+        contentType: detectedType,
+      });
       const document = await store.addDocument({
         id,
         tenantId: session.tenantId,
@@ -318,16 +375,15 @@ export function createApp(options: {
           contentType: document.contentType,
           sizeBytes: document.sizeBytes,
           status: document.status,
+          storageProvider: storageProvider.kind,
           downloadUrl: `/api/documents/${document.id}/file`,
         },
       });
     } catch (error) {
       try {
-        await unlink(resolve(uploadDirectory, id));
+        await storageProvider.delete(id);
       } catch (cleanupError) {
-        if ((cleanupError as NodeJS.ErrnoException).code !== 'ENOENT') {
-          console.error('Failed to remove an unregistered uploaded document:', safeErrorMetadata(cleanupError));
-        }
+        console.error('Failed to remove an unregistered uploaded document:', safeErrorMetadata(cleanupError));
       }
       return next(error);
     }
@@ -345,8 +401,8 @@ export function createApp(options: {
     try {
       const document = await store.findDocument(documentId, session.tenantId);
       if (!document) return res.status(404).json({ ok: false, message: 'Document not found.' });
-      const contents = await readFile(resolve(uploadDirectory, document.storageKey));
-      if (detectDocumentType(contents) !== document.contentType) {
+      const contents = await storageProvider.get(document.storageKey);
+      if (!contents || detectDocumentType(contents) !== document.contentType) {
         return res.status(404).json({ ok: false, message: 'Document not found.' });
       }
       started = await store.beginDocumentOcr({
@@ -362,7 +418,7 @@ export function createApp(options: {
         contents,
         contentType: document.contentType,
       });
-      const structuredData = extractInvoiceCandidate(result);
+      const structuredData = await extractionProvider.extract(result);
       const extraction = await store.saveDocumentExtraction({
         id: documentId,
         tenantId: session.tenantId,
@@ -392,6 +448,9 @@ export function createApp(options: {
       }
       if (error instanceof OcrProviderError) {
         return res.status(error.unavailable ? 503 : 422).json({ ok: false, message: error.message });
+      }
+      if (error instanceof ExtractionProviderError) {
+        return res.status(422).json({ ok: false, message: error.message });
       }
       return next(error);
     }
@@ -426,20 +485,104 @@ export function createApp(options: {
     try {
       const document = await store.findDocument(documentId, session.tenantId);
       if (!document) return res.status(404).json({ ok: false, message: 'Document not found.' });
-      const contents = await readFile(resolve(uploadDirectory, document.storageKey));
-      const contentType = detectDocumentType(contents);
-      if (!contentType || contentType !== document.contentType) {
+      const contents = await storageProvider.get(document.storageKey);
+      const contentType = contents ? detectDocumentType(contents) : null;
+      if (!contents || !contentType || contentType !== document.contentType) {
         return res.status(404).json({ ok: false, message: 'Document not found.' });
       }
 
+      const allowInlinePreview = req.query.inline === '1' && contentType.startsWith('image/');
       res.setHeader('Content-Type', contentType);
-      res.setHeader('Content-Disposition', 'attachment');
+      res.setHeader('Content-Disposition', allowInlinePreview ? 'inline' : 'attachment');
+      res.setHeader('Cache-Control', 'private, no-store');
       res.setHeader('X-Content-Type-Options', 'nosniff');
       return res.send(contents);
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
         return res.status(404).json({ ok: false, message: 'Document not found.' });
       }
+      return next(error);
+    }
+  });
+
+  app.post('/api/documents/:id/jobs', async (req: Request, res: Response, next) => {
+    const session = await requireWriter(req, res, next);
+    if (!session) return;
+    const documentId = req.params.id;
+    if (typeof documentId !== 'string' || !/^[0-9a-f-]{36}$/i.test(documentId)) {
+      return res.status(400).json({ ok: false, message: 'Invalid document id.' });
+    }
+    try {
+      const document = await store.findDocument(documentId, session.tenantId);
+      if (!document) return res.status(404).json({ ok: false, message: 'Document not found.' });
+
+      const headerKey = req.get('idempotency-key')?.trim();
+      const bodyKey = typeof req.body?.idempotencyKey === 'string' ? req.body.idempotencyKey.trim() : '';
+      const idempotencyKey = (headerKey || bodyKey || `ocr:${documentId}`).slice(0, 200);
+
+      const { job, deduplicated } = documentQueue.enqueue({
+        tenantId: session.tenantId,
+        documentId,
+        idempotencyKey,
+        execute: async (_job, updateStage) => {
+          const contents = await storageProvider.get(document.storageKey);
+          if (!contents || detectDocumentType(contents) !== document.contentType) {
+            throw new Error('Stored document bytes are missing or invalid.');
+          }
+          const started = await store.beginDocumentOcr({
+            id: documentId,
+            tenantId: session.tenantId,
+            userId: session.userId,
+          });
+          if (!started) {
+            throw new Error('Document OCR is already running.');
+          }
+          try {
+            updateStage('ocr');
+            const result = await ocrProvider.extract({ contents, contentType: document.contentType });
+            updateStage('extracting');
+            const structuredData = await extractionProvider.extract(result);
+            updateStage('validating');
+            const saved = await store.saveDocumentExtraction({
+              id: documentId,
+              tenantId: session.tenantId,
+              userId: session.userId,
+              result,
+              structuredData,
+            });
+            if (!saved) throw new Error('Document processing state changed.');
+          } catch (error) {
+            await store.failDocumentOcr({
+              id: documentId,
+              tenantId: session.tenantId,
+              userId: session.userId,
+            });
+            throw error;
+          }
+        },
+      });
+
+      return res.status(deduplicated ? 200 : 202).json({ ok: true, deduplicated, data: job });
+    } catch (error) {
+      return next(error);
+    }
+  });
+
+  app.get('/api/documents/:id/jobs', async (req: Request, res: Response, next) => {
+    const session = await requireSession(req, res, next);
+    if (!session) return;
+    const documentId = req.params.id;
+    if (typeof documentId !== 'string' || !/^[0-9a-f-]{36}$/i.test(documentId)) {
+      return res.status(400).json({ ok: false, message: 'Invalid document id.' });
+    }
+    try {
+      const document = await store.findDocument(documentId, session.tenantId);
+      if (!document) return res.status(404).json({ ok: false, message: 'Document not found.' });
+      return res.json({
+        ok: true,
+        data: documentQueue.listForDocument(documentId, session.tenantId),
+      });
+    } catch (error) {
       return next(error);
     }
   });
@@ -456,7 +599,51 @@ export function createApp(options: {
     const session = await requireSession(req, res, next);
     if (!session) return;
     try {
-      return res.json({ ok: true, data: await store.listInvoices(session.tenantId) });
+      const allInvoices = await store.listInvoices(session.tenantId);
+      const sortBy = typeof req.query.sortBy === 'string' &&
+        ['createdAt', 'issueDate', 'total', 'supplier'].includes(req.query.sortBy)
+        ? req.query.sortBy as 'createdAt' | 'issueDate' | 'total' | 'supplier'
+        : undefined;
+      const sortDir = req.query.sortDir === 'asc' || req.query.sortDir === 'desc'
+        ? req.query.sortDir
+        : undefined;
+      const page = typeof req.query.page === 'string' && Number.isFinite(Number(req.query.page))
+        ? Number(req.query.page)
+        : undefined;
+      const pageSize = typeof req.query.pageSize === 'string' && Number.isFinite(Number(req.query.pageSize))
+        ? Number(req.query.pageSize)
+        : undefined;
+      const result = queryInvoices(allInvoices, {
+        q: typeof req.query.q === 'string' ? req.query.q : undefined,
+        status: typeof req.query.status === 'string' ? req.query.status : undefined,
+        currency: typeof req.query.currency === 'string' ? req.query.currency : undefined,
+        supplier: typeof req.query.supplier === 'string' ? req.query.supplier : undefined,
+        sortBy,
+        sortDir,
+        page,
+        pageSize,
+      });
+      return res.json({ ok: true, data: result.items, meta: result.meta });
+    } catch (error) {
+      return next(error);
+    }
+  });
+
+  app.get('/api/invoices/export.csv', async (req: Request, res: Response, next) => {
+    const session = await requireSession(req, res, next);
+    if (!session) return;
+    try {
+      const requestedStatus = typeof req.query.status === 'string' ? req.query.status : 'approved';
+      const statusFilter = ['approved', 'needs_review', 'rejected', 'all'].includes(requestedStatus)
+        ? requestedStatus as 'approved' | 'needs_review' | 'rejected' | 'all'
+        : 'approved';
+      const allInvoices = await store.listInvoices(session.tenantId);
+      const csv = exportInvoicesToCsv(allInvoices, statusFilter);
+      res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+      res.setHeader('Content-Disposition', 'attachment; filename="finsight-invoices.csv"');
+      res.setHeader('Cache-Control', 'private, no-store');
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      return res.send(csv);
     } catch (error) {
       return next(error);
     }
@@ -476,7 +663,10 @@ export function createApp(options: {
         invoice: validation.extracted,
         confidence: validation.confidence,
       });
-      return res.status(201).json({ ok: true, data: invoice, warnings: validation.warnings });
+      const tenantInvoices = await store.listInvoices(session.tenantId);
+      const intelligenceHints = detectFinancialAnomalies(tenantInvoices)
+        .filter((alert) => alert.invoiceId === invoice.id || alert.relatedInvoiceIds.includes(invoice.id));
+      return res.status(201).json({ ok: true, data: invoice, warnings: validation.warnings, intelligenceHints });
     } catch (error) {
       if (error instanceof DataConflictError) return res.status(409).json({ ok: false, message: error.message });
       return next(error);
@@ -501,7 +691,10 @@ export function createApp(options: {
         confidence: validation.confidence,
       });
       if (!invoice) return res.status(404).json({ ok: false, message: 'Invoice not found.' });
-      return res.json({ ok: true, data: invoice, warnings: validation.warnings });
+      const tenantInvoices = await store.listInvoices(session.tenantId);
+      const intelligenceHints = detectFinancialAnomalies(tenantInvoices)
+        .filter((alert) => alert.invoiceId === invoice.id || alert.relatedInvoiceIds.includes(invoice.id));
+      return res.json({ ok: true, data: invoice, warnings: validation.warnings, intelligenceHints });
     } catch (error) {
       if (error instanceof DataConflictError) return res.status(409).json({ ok: false, message: error.message });
       return next(error);
@@ -544,6 +737,198 @@ export function createApp(options: {
       return res.json({ ok: true, data: invoice });
     } catch (error) {
       if (error instanceof DataConflictError) return res.status(409).json({ ok: false, message: error.message });
+      return next(error);
+    }
+  });
+
+  app.get('/api/intelligence/overview', async (req: Request, res: Response, next) => {
+    const session = await requireSession(req, res, next);
+    if (!session) return;
+    try {
+      const tenantInvoices = await store.listInvoices(session.tenantId);
+      return res.json({
+        ok: true,
+        data: buildFinancialIntelligenceOverview(tenantInvoices),
+      });
+    } catch (error) {
+      return next(error);
+    }
+  });
+
+  app.get('/api/intelligence/vendors', async (req: Request, res: Response, next) => {
+    const session = await requireSession(req, res, next);
+    if (!session) return;
+    try {
+      const tenantInvoices = await store.listInvoices(session.tenantId);
+      return res.json({
+        ok: true,
+        data: buildVendorProfiles(tenantInvoices),
+      });
+    } catch (error) {
+      return next(error);
+    }
+  });
+
+  app.get('/api/intelligence/anomalies', async (req: Request, res: Response, next) => {
+    const session = await requireSession(req, res, next);
+    if (!session) return;
+    try {
+      const tenantInvoices = await store.listInvoices(session.tenantId);
+      const duplicates = detectDuplicateCandidates(tenantInvoices);
+      const anomalies = detectFinancialAnomalies(tenantInvoices, duplicates);
+      return res.json({
+        ok: true,
+        data: { duplicates, anomalies },
+      });
+    } catch (error) {
+      return next(error);
+    }
+  });
+
+  app.get('/api/intelligence/forecast', async (req: Request, res: Response, next) => {
+    const session = await requireSession(req, res, next);
+    if (!session) return;
+    try {
+      const tenantInvoices = await store.listInvoices(session.tenantId);
+      return res.json({
+        ok: true,
+        data: buildCashFlowForecast(tenantInvoices),
+      });
+    } catch (error) {
+      return next(error);
+    }
+  });
+
+  app.post('/api/intelligence/simulate', async (req: Request, res: Response, next) => {
+    const session = await requireSession(req, res, next);
+    if (!session) return;
+    const parsed = whatIfSimulationInputSchema.safeParse(req.body ?? {});
+    if (!parsed.success) {
+      return res.status(400).json({ ok: false, message: 'Invalid simulation parameters.', errors: parsed.error.flatten() });
+    }
+    try {
+      const tenantInvoices = await store.listInvoices(session.tenantId);
+      return res.json({
+        ok: true,
+        data: runWhatIfSimulation(tenantInvoices, parsed.data),
+      });
+    } catch (error) {
+      return next(error);
+    }
+  });
+
+  app.post('/api/analyst/query', async (req: Request, res: Response, next) => {
+    const session = await requireSession(req, res, next);
+    if (!session) return;
+    const parsed = analystQuerySchema.safeParse(req.body);
+    if (!parsed.success) {
+      return res.status(400).json({ ok: false, message: 'Ask a financial question between 2 and 500 characters.' });
+    }
+    try {
+      const tenantInvoices = await store.listInvoices(session.tenantId);
+      const answer = await answerFinancialQuestion(parsed.data.question, tenantInvoices);
+      return res.json({ ok: true, data: answer });
+    } catch (error) {
+      return next(error);
+    }
+  });
+
+  app.get('/api/purchase-orders', async (req: Request, res: Response, next) => {
+    const session = await requireSession(req, res, next);
+    if (!session) return;
+    try {
+      return res.json({ ok: true, data: await store.listPurchaseOrders(session.tenantId) });
+    } catch (error) {
+      return next(error);
+    }
+  });
+
+  app.post('/api/purchase-orders', async (req: Request, res: Response, next) => {
+    const session = await requireWriter(req, res, next);
+    if (!session) return;
+    const parsed = purchaseOrderInputSchema.safeParse(req.body);
+    if (!parsed.success) {
+      return res.status(400).json({ ok: false, message: 'Invalid purchase order payload.', errors: parsed.error.flatten() });
+    }
+    try {
+      const po = await store.createPurchaseOrder({
+        tenantId: session.tenantId,
+        userId: session.userId,
+        po: parsed.data,
+      });
+      return res.status(201).json({ ok: true, data: po });
+    } catch (error) {
+      if (error instanceof DataConflictError) return res.status(409).json({ ok: false, message: error.message });
+      return next(error);
+    }
+  });
+
+  app.get('/api/goods-receipts', async (req: Request, res: Response, next) => {
+    const session = await requireSession(req, res, next);
+    if (!session) return;
+    try {
+      return res.json({ ok: true, data: await store.listGoodsReceipts(session.tenantId) });
+    } catch (error) {
+      return next(error);
+    }
+  });
+
+  app.post('/api/goods-receipts', async (req: Request, res: Response, next) => {
+    const session = await requireWriter(req, res, next);
+    if (!session) return;
+    const parsed = goodsReceiptInputSchema.safeParse(req.body);
+    if (!parsed.success) {
+      return res.status(400).json({ ok: false, message: 'Invalid goods receipt payload.', errors: parsed.error.flatten() });
+    }
+    try {
+      const receipt = await store.createGoodsReceipt({
+        tenantId: session.tenantId,
+        userId: session.userId,
+        receipt: parsed.data,
+      });
+      return res.status(201).json({ ok: true, data: receipt });
+    } catch (error) {
+      if (error instanceof DataConflictError) return res.status(409).json({ ok: false, message: error.message });
+      return next(error);
+    }
+  });
+
+  app.get('/api/matching/three-way', async (req: Request, res: Response, next) => {
+    const session = await requireSession(req, res, next);
+    if (!session) return;
+    try {
+      const [tenantInvoices, pos, receipts] = await Promise.all([
+        store.listInvoices(session.tenantId),
+        store.listPurchaseOrders(session.tenantId),
+        store.listGoodsReceipts(session.tenantId),
+      ]);
+      return res.json({
+        ok: true,
+        data: evaluateThreeWayMatching(tenantInvoices, pos, receipts),
+      });
+    } catch (error) {
+      return next(error);
+    }
+  });
+
+  app.get('/api/graph/evidence', async (req: Request, res: Response, next) => {
+    const session = await requireSession(req, res, next);
+    if (!session) return;
+    try {
+      const [tenantInvoices, pos, receipts] = await Promise.all([
+        store.listInvoices(session.tenantId),
+        store.listPurchaseOrders(session.tenantId),
+        store.listGoodsReceipts(session.tenantId),
+      ]);
+      const anomalies = detectFinancialAnomalies(tenantInvoices);
+      const focusNodeId = typeof req.query.focus === 'string' && req.query.focus.trim()
+        ? req.query.focus.trim()
+        : undefined;
+      return res.json({
+        ok: true,
+        data: buildFinancialEvidenceGraph(tenantInvoices, pos, receipts, anomalies, focusNodeId),
+      });
+    } catch (error) {
       return next(error);
     }
   });

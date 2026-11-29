@@ -1,18 +1,21 @@
 import { z } from 'zod';
 
 const MAX_DOCUMENT_BYTES = 12 * 1024 * 1024;
+const boundingBoxSchema = z.object({
+  x: z.number().int().nonnegative(),
+  y: z.number().int().nonnegative(),
+  width: z.number().int().nonnegative(),
+  height: z.number().int().nonnegative(),
+});
 const tokenSchema = z.object({
   text: z.string(),
   confidence: z.number().min(0).max(1),
-  box: z.object({
-    x: z.number().int().nonnegative(),
-    y: z.number().int().nonnegative(),
-    width: z.number().int().nonnegative(),
-    height: z.number().int().nonnegative(),
-  }),
+  box: boundingBoxSchema,
 });
 const pageSchema = z.object({
   pageNumber: z.number().int().positive(),
+  width: z.number().int().positive().optional(),
+  height: z.number().int().positive().optional(),
   text: z.string(),
   tokens: z.array(tokenSchema),
 });
@@ -24,6 +27,9 @@ const ocrResultSchema = z.object({
   text: z.string(),
 });
 
+export type OcrBoundingBox = z.infer<typeof boundingBoxSchema>;
+export type OcrToken = z.infer<typeof tokenSchema>;
+export type OcrPage = z.infer<typeof pageSchema>;
 export type OcrResult = z.infer<typeof ocrResultSchema>;
 export interface OcrProvider {
   extract(input: {

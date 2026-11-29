@@ -1,10 +1,29 @@
 import { and, desc, eq, ne } from 'drizzle-orm';
 import { randomUUID } from 'node:crypto';
 import { db } from './index.js';
-import { auditLogs, documentExtractions, invoices, invoiceItems, reviewHistory, tenants, uploadedDocuments, users } from './schema.js';
+import {
+  auditLogs,
+  documentExtractions,
+  goodsReceiptItems,
+  goodsReceipts,
+  invoices,
+  invoiceItems,
+  purchaseOrderItems,
+  purchaseOrders,
+  reviewHistory,
+  tenants,
+  uploadedDocuments,
+  users,
+} from './schema.js';
 import { invoiceInputSchema, type InvoicePayload } from '../services/invoice-validation.js';
 import type { InvoiceExtractionCandidate } from '../services/invoice-extraction.js';
 import type { OcrResult } from '../services/ocr-provider.js';
+import type {
+  GoodsReceiptPayload,
+  GoodsReceiptRecord,
+  PurchaseOrderPayload,
+  PurchaseOrderRecord,
+} from '../services/three-way-matching.js';
 
 export type Account = {
   id: number;
@@ -102,6 +121,18 @@ export interface FinSightStore {
     createdAt: Date;
     userName: string;
   }>>;
+  createPurchaseOrder(input: {
+    tenantId: number;
+    userId: number;
+    po: PurchaseOrderPayload;
+  }): Promise<PurchaseOrderRecord>;
+  listPurchaseOrders(tenantId: number): Promise<PurchaseOrderRecord[]>;
+  createGoodsReceipt(input: {
+    tenantId: number;
+    userId: number;
+    receipt: GoodsReceiptPayload;
+  }): Promise<GoodsReceiptRecord>;
+  listGoodsReceipts(tenantId: number): Promise<GoodsReceiptRecord[]>;
 }
 
 function isUniqueViolation(error: unknown): boolean {
@@ -535,5 +566,179 @@ export const postgresStore: FinSightStore = {
       .where(and(eq(reviewHistory.invoiceId, invoiceId), eq(reviewHistory.tenantId, tenantId)))
       .orderBy(desc(reviewHistory.createdAt));
     return rows;
+  },
+
+  async createPurchaseOrder(input) {
+    try {
+      return await db.transaction(async (tx) => {
+        const [po] = await tx.insert(purchaseOrders).values({
+          tenantId: input.tenantId,
+          poNumber: input.po.poNumber,
+          supplier: input.po.supplier,
+          issueDate: input.po.issueDate,
+          expectedDate: input.po.expectedDate || null,
+          currency: input.po.currency,
+          subtotal: input.po.subtotal.toFixed(2),
+          tax: input.po.tax.toFixed(2),
+          total: input.po.total.toFixed(2),
+          status: 'open',
+          createdBy: input.userId,
+        }).returning();
+
+        const items = await tx.insert(purchaseOrderItems).values(
+          input.po.lineItems.map((item) => ({
+            purchaseOrderId: po.id,
+            description: item.description,
+            quantity: item.quantity.toFixed(4),
+            unitPrice: item.unitPrice.toFixed(2),
+            amount: item.amount.toFixed(2),
+          })),
+        ).returning();
+
+        await tx.insert(auditLogs).values({
+          tenantId: input.tenantId,
+          userId: input.userId,
+          action: 'purchase_order.created',
+          entityType: 'purchase_order',
+          entityId: po.id,
+          payload: { poNumber: po.poNumber, supplier: po.supplier, currency: po.currency },
+        });
+
+        return {
+          id: po.id,
+          poNumber: po.poNumber,
+          supplier: po.supplier,
+          issueDate: po.issueDate,
+          expectedDate: po.expectedDate,
+          currency: po.currency,
+          subtotal: po.subtotal,
+          tax: po.tax,
+          total: po.total,
+          status: po.status,
+          createdAt: po.createdAt,
+          lineItems: items.map((item) => ({
+            description: item.description,
+            quantity: item.quantity,
+            unitPrice: item.unitPrice,
+            amount: item.amount,
+          })),
+        };
+      });
+    } catch (error) {
+      if (isUniqueViolation(error)) throw new DataConflictError('A purchase order with this number already exists.');
+      throw error;
+    }
+  },
+
+  async listPurchaseOrders(tenantId) {
+    const rows = await db.select().from(purchaseOrders)
+      .where(eq(purchaseOrders.tenantId, tenantId))
+      .orderBy(desc(purchaseOrders.createdAt));
+
+    return Promise.all(rows.map(async (po) => {
+      const items = await db.select().from(purchaseOrderItems).where(eq(purchaseOrderItems.purchaseOrderId, po.id));
+      return {
+        id: po.id,
+        poNumber: po.poNumber,
+        supplier: po.supplier,
+        issueDate: po.issueDate,
+        expectedDate: po.expectedDate,
+        currency: po.currency,
+        subtotal: po.subtotal,
+        tax: po.tax,
+        total: po.total,
+        status: po.status,
+        createdAt: po.createdAt,
+        lineItems: items.map((item) => ({
+          description: item.description,
+          quantity: item.quantity,
+          unitPrice: item.unitPrice,
+          amount: item.amount,
+        })),
+      };
+    }));
+  },
+
+  async createGoodsReceipt(input) {
+    try {
+      return await db.transaction(async (tx) => {
+        let verifiedPoId: string | null = null;
+        if (input.receipt.purchaseOrderId) {
+          const [po] = await tx.select({ id: purchaseOrders.id }).from(purchaseOrders).where(and(
+            eq(purchaseOrders.id, input.receipt.purchaseOrderId),
+            eq(purchaseOrders.tenantId, input.tenantId),
+          )).limit(1);
+          if (!po) throw new DataConflictError('Referenced purchase order was not found in your organization.');
+          verifiedPoId = po.id;
+        }
+
+        const [grn] = await tx.insert(goodsReceipts).values({
+          tenantId: input.tenantId,
+          purchaseOrderId: verifiedPoId,
+          receiptNumber: input.receipt.receiptNumber,
+          supplier: input.receipt.supplier,
+          receivedDate: input.receipt.receivedDate,
+          notes: input.receipt.notes ?? null,
+          createdBy: input.userId,
+        }).returning();
+
+        const items = await tx.insert(goodsReceiptItems).values(
+          input.receipt.items.map((item) => ({
+            goodsReceiptId: grn.id,
+            description: item.description,
+            receivedQuantity: item.receivedQuantity.toFixed(4),
+          })),
+        ).returning();
+
+        await tx.insert(auditLogs).values({
+          tenantId: input.tenantId,
+          userId: input.userId,
+          action: 'goods_receipt.created',
+          entityType: 'goods_receipt',
+          entityId: grn.id,
+          payload: { receiptNumber: grn.receiptNumber, purchaseOrderId: verifiedPoId },
+        });
+
+        return {
+          id: grn.id,
+          purchaseOrderId: grn.purchaseOrderId,
+          receiptNumber: grn.receiptNumber,
+          supplier: grn.supplier,
+          receivedDate: grn.receivedDate,
+          notes: grn.notes,
+          createdAt: grn.createdAt,
+          items: items.map((item) => ({
+            description: item.description,
+            receivedQuantity: item.receivedQuantity,
+          })),
+        };
+      });
+    } catch (error) {
+      if (isUniqueViolation(error)) throw new DataConflictError('A goods receipt with this number already exists.');
+      throw error;
+    }
+  },
+
+  async listGoodsReceipts(tenantId) {
+    const rows = await db.select().from(goodsReceipts)
+      .where(eq(goodsReceipts.tenantId, tenantId))
+      .orderBy(desc(goodsReceipts.createdAt));
+
+    return Promise.all(rows.map(async (grn) => {
+      const items = await db.select().from(goodsReceiptItems).where(eq(goodsReceiptItems.goodsReceiptId, grn.id));
+      return {
+        id: grn.id,
+        purchaseOrderId: grn.purchaseOrderId,
+        receiptNumber: grn.receiptNumber,
+        supplier: grn.supplier,
+        receivedDate: grn.receivedDate,
+        notes: grn.notes,
+        createdAt: grn.createdAt,
+        items: items.map((item) => ({
+          description: item.description,
+          receivedQuantity: item.receivedQuantity,
+        })),
+      };
+    }));
   },
 };

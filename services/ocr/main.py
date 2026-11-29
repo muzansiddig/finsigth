@@ -30,6 +30,8 @@ class Token(BaseModel):
 
 class Page(BaseModel):
     pageNumber: int
+    width: int | None = None
+    height: int | None = None
     text: str
     tokens: list[Token]
 
@@ -98,6 +100,8 @@ def _page_result(image: Image.Image, page_number: int, deadline: float) -> Page:
         lines.setdefault(line_key, []).append(text)
     return Page(
         pageNumber=page_number,
+        width=int(image.width),
+        height=int(image.height),
         text="\n".join(" ".join(words) for words in lines.values()),
         tokens=tokens,
     )

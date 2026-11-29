@@ -19,6 +19,13 @@ import type { InvoicePayload } from './services/invoice-validation.js';
 import { extractInvoiceCandidate } from './services/invoice-extraction.js';
 import type { InvoiceExtractionCandidate } from './services/invoice-extraction.js';
 import type { OcrResult } from './services/ocr-provider.js';
+import { SlidingWindowRateLimiter } from './services/security-and-export.js';
+import type {
+  GoodsReceiptPayload,
+  GoodsReceiptRecord,
+  PurchaseOrderPayload,
+  PurchaseOrderRecord,
+} from './services/three-way-matching.js';
 
 const sessionSecret = 'test-only-session-secret-with-more-than-32-bytes';
 const invoiceInput: InvoicePayload = {
@@ -255,6 +262,78 @@ class MemoryStore implements FinSightStore {
 
   async listReviewHistory(invoiceId: string, tenantId: number) {
     return (await this.findInvoice(invoiceId, tenantId)) ? this.events.get(invoiceId) ?? [] : [];
+  }
+
+  readonly purchaseOrders = new Map<string, PurchaseOrderRecord>();
+  readonly poTenant = new Map<string, number>();
+  readonly goodsReceipts = new Map<string, GoodsReceiptRecord>();
+  readonly grnTenant = new Map<string, number>();
+
+  async createPurchaseOrder(input: { tenantId: number; userId: number; po: PurchaseOrderPayload }) {
+    if ([...this.purchaseOrders.values()].some((po) =>
+      po.poNumber === input.po.poNumber && this.poTenant.get(po.id) === input.tenantId,
+    )) throw new DataConflictError('A purchase order with this number already exists.');
+    const id = randomUUID();
+    const record: PurchaseOrderRecord = {
+      id,
+      poNumber: input.po.poNumber,
+      supplier: input.po.supplier,
+      issueDate: input.po.issueDate,
+      expectedDate: input.po.expectedDate || null,
+      currency: input.po.currency,
+      subtotal: input.po.subtotal.toFixed(2),
+      tax: input.po.tax.toFixed(2),
+      total: input.po.total.toFixed(2),
+      status: 'open',
+      createdAt: new Date(),
+      lineItems: input.po.lineItems.map((item) => ({
+        description: item.description,
+        quantity: item.quantity.toFixed(4),
+        unitPrice: item.unitPrice.toFixed(2),
+        amount: item.amount.toFixed(2),
+      })),
+    };
+    this.purchaseOrders.set(id, record);
+    this.poTenant.set(id, input.tenantId);
+    return record;
+  }
+
+  async listPurchaseOrders(tenantId: number) {
+    return [...this.purchaseOrders.values()].filter((po) => this.poTenant.get(po.id) === tenantId);
+  }
+
+  async createGoodsReceipt(input: { tenantId: number; userId: number; receipt: GoodsReceiptPayload }) {
+    if ([...this.goodsReceipts.values()].some((grn) =>
+      grn.receiptNumber === input.receipt.receiptNumber && this.grnTenant.get(grn.id) === input.tenantId,
+    )) throw new DataConflictError('A goods receipt with this number already exists.');
+    let verifiedPoId: string | null = null;
+    if (input.receipt.purchaseOrderId) {
+      if (this.poTenant.get(input.receipt.purchaseOrderId) !== input.tenantId) {
+        throw new DataConflictError('Referenced purchase order was not found in your organization.');
+      }
+      verifiedPoId = input.receipt.purchaseOrderId;
+    }
+    const id = randomUUID();
+    const record: GoodsReceiptRecord = {
+      id,
+      purchaseOrderId: verifiedPoId,
+      receiptNumber: input.receipt.receiptNumber,
+      supplier: input.receipt.supplier,
+      receivedDate: input.receipt.receivedDate,
+      notes: input.receipt.notes ?? null,
+      createdAt: new Date(),
+      items: input.receipt.items.map((item) => ({
+        description: item.description,
+        receivedQuantity: item.receivedQuantity.toFixed(4),
+      })),
+    };
+    this.goodsReceipts.set(id, record);
+    this.grnTenant.set(id, input.tenantId);
+    return record;
+  }
+
+  async listGoodsReceipts(tenantId: number) {
+    return [...this.goodsReceipts.values()].filter((grn) => this.grnTenant.get(grn.id) === tenantId);
   }
 
   readonly invoiceTenant = new Map<string, number>();
@@ -540,5 +619,276 @@ describe('persisted invoice review workflow', () => {
     assert.equal((await owner.post('/api/invoices').send(invoiceInput)).status, 201);
     const duplicate = await owner.post('/api/invoices').send(invoiceInput);
     assert.equal(duplicate.status, 409);
+  });
+});
+
+describe('financial intelligence and evidence preview endpoints', () => {
+  it('enforces authentication and tenant isolation on intelligence endpoints and detects price spikes', async () => {
+    assert.equal((await request(app).get('/api/intelligence/overview')).status, 401);
+    assert.equal((await request(app).get('/api/intelligence/vendors')).status, 401);
+    assert.equal((await request(app).get('/api/intelligence/anomalies')).status, 401);
+
+    const tenantA = await register('intel-a@example.test');
+    const tenantB = await register('intel-b@example.test');
+
+    await tenantA.post('/api/invoices').send({
+      ...invoiceInput,
+      invoiceNumber: 'NW-01',
+      supplier: 'Northwind Trading LLC',
+      issueDate: '2026-07-01',
+      dueDate: '2026-07-15',
+      subtotal: 100,
+      tax: 10,
+      total: 110,
+      lineItems: [{ description: 'Cloud Server', quantity: 1, unitPrice: 100, amount: 100 }],
+    });
+    await tenantA.post('/api/invoices').send({
+      ...invoiceInput,
+      invoiceNumber: 'NW-02',
+      supplier: 'Northwind Ltd',
+      issueDate: '2026-08-01',
+      dueDate: '2026-08-15',
+      subtotal: 100,
+      tax: 10,
+      total: 110,
+      lineItems: [{ description: 'Cloud Server', quantity: 1, unitPrice: 100, amount: 100 }],
+    });
+    const spiked = await tenantA.post('/api/invoices').send({
+      ...invoiceInput,
+      invoiceNumber: 'NW-03',
+      supplier: 'Northwind Trading LLC',
+      issueDate: '2026-09-01',
+      dueDate: '2026-09-15',
+      subtotal: 180,
+      tax: 18,
+      total: 198,
+      lineItems: [{ description: 'Cloud Server', quantity: 1, unitPrice: 180, amount: 180 }],
+    });
+    assert.equal(spiked.status, 201);
+    assert.ok(Array.isArray(spiked.body.intelligenceHints));
+    assert.ok(spiked.body.intelligenceHints.some((hint: { type: string }) => hint.type === 'vendor_price_deviation'));
+
+    const overviewA = await tenantA.get('/api/intelligence/overview');
+    assert.equal(overviewA.status, 200);
+    assert.equal(overviewA.body.data.totalInvoices, 3);
+    assert.equal(overviewA.body.data.vendors.length, 1);
+    assert.ok(overviewA.body.data.anomalies.some((alert: { type: string }) => alert.type === 'vendor_price_deviation'));
+
+    const vendorsA = await tenantA.get('/api/intelligence/vendors');
+    assert.equal(vendorsA.status, 200);
+    assert.equal(vendorsA.body.data[0].aliases.length, 2);
+
+    const anomaliesA = await tenantA.get('/api/intelligence/anomalies');
+    assert.equal(anomaliesA.status, 200);
+    assert.ok(anomaliesA.body.data.anomalies.length >= 1);
+
+    // Tenant B must see zero records or anomalies from Tenant A.
+    const overviewB = await tenantB.get('/api/intelligence/overview');
+    assert.equal(overviewB.status, 200);
+    assert.equal(overviewB.body.data.totalInvoices, 0);
+    assert.deepEqual(overviewB.body.data.vendors, []);
+    assert.deepEqual(overviewB.body.data.anomalies, []);
+  });
+
+  it('serves inline preview only for images when requested while keeping attachment default and tenant scope', async () => {
+    const owner = await register('preview-owner@example.test');
+    const other = await register('preview-other@example.test');
+    const pngBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00]);
+    const uploaded = await owner
+      .post('/api/documents')
+      .attach('file', pngBytes, { filename: 'invoice.png', contentType: 'image/png' });
+    assert.equal(uploaded.status, 201);
+
+    const inline = await owner.get(`/api/documents/${uploaded.body.data.id}/file?inline=1`);
+    assert.equal(inline.status, 200);
+    assert.equal(inline.headers['content-disposition'], 'inline');
+    assert.equal(inline.headers['x-content-type-options'], 'nosniff');
+
+    const download = await owner.get(`/api/documents/${uploaded.body.data.id}/file`);
+    assert.equal(download.status, 200);
+    assert.equal(download.headers['content-disposition'], 'attachment');
+
+    const crossTenant = await other.get(`/api/documents/${uploaded.body.data.id}/file?inline=1`);
+    assert.equal(crossTenant.status, 404);
+  });
+
+  it('enforces auth, validation, and strict tenant isolation on AI Analyst, Forecast, and What-If Simulator routes', async () => {
+    assert.equal((await request(app).post('/api/analyst/query').send({ question: 'Spend summary' })).status, 401);
+    assert.equal((await request(app).get('/api/intelligence/forecast')).status, 401);
+    assert.equal((await request(app).post('/api/intelligence/simulate').send({ vendorCostChangePercent: 15 })).status, 401);
+
+    const tenantA = await register('analyst-a@example.test');
+    const tenantB = await register('analyst-b@example.test');
+
+    const badQuestion = await tenantA.post('/api/analyst/query').send({ question: 'x' });
+    assert.equal(badQuestion.status, 400);
+
+    const badSim = await tenantA.post('/api/intelligence/simulate').send({ vendorCostChangePercent: 999 });
+    assert.equal(badSim.status, 400);
+
+    await tenantA.post('/api/invoices').send({
+      ...invoiceInput,
+      invoiceNumber: 'AN-01',
+      supplier: 'شركة النور للتجارة',
+      currency: 'SAR',
+      subtotal: 1000,
+      tax: 150,
+      total: 1150,
+      lineItems: [{ description: 'استضافة سحابية', quantity: 1, unitPrice: 1000, amount: 1000 }],
+    });
+
+    const analystA = await tenantA.post('/api/analyst/query').send({ question: 'ما ملخص المصروفات؟' });
+    assert.equal(analystA.status, 200);
+    assert.equal(analystA.body.data.language, 'ar');
+    assert.equal(analystA.body.data.citations.length, 1);
+    assert.equal(analystA.body.data.citations[0].invoiceNumber, 'AN-01');
+
+    const forecastA = await tenantA.get('/api/intelligence/forecast');
+    assert.equal(forecastA.status, 200);
+    assert.equal(forecastA.body.data.forecasts.length, 1);
+    assert.equal(forecastA.body.data.forecasts[0].currency, 'SAR');
+
+    const simA = await tenantA.post('/api/intelligence/simulate').send({
+      currency: 'SAR',
+      vendorCostChangePercent: 15,
+      horizonMonths: 2,
+    });
+    assert.equal(simA.status, 200);
+    assert.equal(simA.body.data.baselineHorizonSpend, 2300);
+    assert.equal(simA.body.data.simulatedHorizonSpend, 2645);
+
+    // Tenant B receives zero citations, zero forecasts, and zero simulated spend from Tenant A.
+    const analystB = await tenantB.post('/api/analyst/query').send({ question: 'Spend summary?' });
+    assert.equal(analystB.status, 200);
+    assert.deepEqual(analystB.body.data.citations, []);
+
+    const forecastB = await tenantB.get('/api/intelligence/forecast');
+    assert.equal(forecastB.status, 200);
+    assert.deepEqual(forecastB.body.data.forecasts, []);
+  });
+
+  it('supports three-way matching, evidence graph, safe CSV export, pagination, async jobs, and auth rate limiting', async () => {
+    const owner = await register('ops-owner@example.test');
+    const other = await register('ops-other@example.test');
+
+    // Create PO, Goods Receipt, and matching Invoice for tenant A.
+    const poRes = await owner.post('/api/purchase-orders').send({
+      poNumber: 'PO-2026-1',
+      supplier: 'Northwind Trading LLC',
+      issueDate: '2026-10-01',
+      currency: 'USD',
+      subtotal: 125,
+      tax: 12.5,
+      total: 137.5,
+      lineItems: [{ description: 'Service', quantity: 1, unitPrice: 125, amount: 125 }],
+    });
+    assert.equal(poRes.status, 201);
+
+    const grnRes = await owner.post('/api/goods-receipts').send({
+      receiptNumber: 'GRN-2026-1',
+      purchaseOrderId: poRes.body.data.id,
+      supplier: 'Northwind Trading LLC',
+      receivedDate: '2026-10-02',
+      items: [{ description: 'Service', receivedQuantity: 1 }],
+    });
+    assert.equal(grnRes.status, 201);
+
+    // Cross-tenant GRN linking to Tenant A's PO must be rejected.
+    const crossGrn = await other.post('/api/goods-receipts').send({
+      receiptNumber: 'GRN-EVIL-1',
+      purchaseOrderId: poRes.body.data.id,
+      supplier: 'Northwind Trading LLC',
+      receivedDate: '2026-10-02',
+      items: [{ description: 'Service', receivedQuantity: 1 }],
+    });
+    assert.equal(crossGrn.status, 409);
+
+    const invRes = await owner.post('/api/invoices').send({
+      ...invoiceInput,
+      invoiceNumber: 'INV-MATCH-1',
+      supplier: '=Northwind Trading LLC',
+    });
+    assert.equal(invRes.status, 201);
+
+    const matchRes = await owner.get('/api/matching/three-way');
+    assert.equal(matchRes.status, 200);
+    assert.equal(matchRes.body.data.length, 1);
+    assert.equal(matchRes.body.data[0].status, 'matched');
+
+    const graphRes = await owner.get('/api/graph/evidence');
+    assert.equal(graphRes.status, 200);
+    assert.equal(graphRes.body.data.summary.purchaseOrders, 1);
+    assert.equal(graphRes.body.data.summary.goodsReceipts, 1);
+    assert.equal(graphRes.body.data.summary.invoices, 1);
+
+    // Tenant B sees empty matching & graph.
+    assert.deepEqual((await other.get('/api/matching/three-way')).body.data, []);
+    assert.equal((await other.get('/api/graph/evidence')).body.data.summary.invoices, 0);
+
+    // Approve invoice & verify formula-safe CSV export defaults to approved records.
+    await owner.patch(`/api/invoices/${invRes.body.data.id}/status`).send({
+      status: 'approved',
+      reason: 'Verified three-way match.',
+    });
+    const csvRes = await owner.get('/api/invoices/export.csv');
+    assert.equal(csvRes.status, 200);
+    assert.match(csvRes.headers['content-type'], /text\/csv/);
+    assert.ok(csvRes.text.includes('INV-MATCH-1'));
+    assert.ok(csvRes.text.includes("'=Northwind Trading LLC"));
+
+    // Search & pagination metadata on GET /api/invoices.
+    const filtered = await owner.get('/api/invoices?q=MATCH&status=approved&page=1&pageSize=5');
+    assert.equal(filtered.status, 200);
+    assert.equal(filtered.body.meta.total, 1);
+
+    // Async document job with idempotency key deduplication.
+    const ocrApp = createApp({
+      uploadDirectory,
+      store,
+      sessionSecret,
+      authRateLimiter: new SlidingWindowRateLimiter(2, 60_000),
+      ocrProvider: {
+        async extract() {
+          return {
+            provider: 'tesseract-local',
+            engineVersion: '5.3.0',
+            languages: 'eng+ara',
+            pages: [{ pageNumber: 1, text: 'Invoice Number: JOB-1\nTotal: 50.00 USD', tokens: [] }],
+            text: 'Invoice Number: JOB-1\nTotal: 50.00 USD',
+          };
+        },
+      },
+    });
+    const ocrClient = await register('job-owner@example.test', request.agent(ocrApp));
+    const pngBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00]);
+    const uploaded = await ocrClient
+      .post('/api/documents')
+      .attach('file', pngBytes, { filename: 'job.png', contentType: 'image/png' });
+    assert.equal(uploaded.status, 201);
+
+    const job1 = await ocrClient
+      .post(`/api/documents/${uploaded.body.data.id}/jobs`)
+      .set('Idempotency-Key', 'unique-job-1');
+    assert.equal(job1.status, 202);
+    assert.equal(job1.body.deduplicated, false);
+
+    const jobDup = await ocrClient
+      .post(`/api/documents/${uploaded.body.data.id}/jobs`)
+      .set('Idempotency-Key', 'unique-job-1');
+    assert.equal(jobDup.status, 200);
+    assert.equal(jobDup.body.deduplicated, true);
+    assert.equal(jobDup.body.data.id, job1.body.data.id);
+
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    const jobsList = await ocrClient.get(`/api/documents/${uploaded.body.data.id}/jobs`);
+    assert.equal(jobsList.status, 200);
+    assert.equal(jobsList.body.data[0].status, 'completed');
+
+    // Rate limiting on login (limit=2 on ocrApp).
+    await request(ocrApp).post('/api/auth/login').send({ email: 'a@b.test', password: 'wrong' });
+    await request(ocrApp).post('/api/auth/login').send({ email: 'a@b.test', password: 'wrong' });
+    const throttled = await request(ocrApp).post('/api/auth/login').send({ email: 'a@b.test', password: 'wrong' });
+    assert.equal(throttled.status, 429);
+    assert.ok(throttled.headers['retry-after']);
   });
 });

@@ -29,6 +29,13 @@
       "when": 1792430966239,
       "tag": "0003_outgoing_tombstone",
       "breakpoints": true
+    },
+    {
+      "idx": 4,
+      "version": "7",
+      "when": 1795979640000,
+      "tag": "0004_financial_intelligence_and_ops",
+      "breakpoints": true
     }
   ]
 }
