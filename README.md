@@ -8,6 +8,9 @@
 [![Node.js](https://img.shields.io/badge/Node.js-20%2B-43853D?logo=nodedotjs&logoColor=white)](https://nodejs.org/)
 [![React](https://img.shields.io/badge/React-18-149ECA?logo=react&logoColor=white)](https://react.dev/)
 [![PostgreSQL](https://img.shields.io/badge/PostgreSQL-16-4169E1?logo=postgresql&logoColor=white)](https://www.postgresql.org/)
+[![Live on Vercel](https://img.shields.io/badge/Vercel-Live%20Frontend-000000?logo=vercel&logoColor=white)](https://finsight-inky-nu.vercel.app)
+
+**Live Frontend Preview:** [https://finsight-inky-nu.vercel.app](https://finsight-inky-nu.vercel.app)
 
 ![FinSight interface preview](docs/preview.svg)
 
