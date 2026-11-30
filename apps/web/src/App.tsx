@@ -130,6 +130,7 @@ export default function App() {
   const [ocrResult, setOcrResult] = useState<DocumentExtraction | null>(null);
   const [account, setAccount] = useState<Account | null>(null);
   const [authReady, setAuthReady] = useState(false);
+  const [previewMode, setPreviewMode] = useState(false);
   const [authMode, setAuthMode] = useState<'login' | 'register'>('login');
   const [authBusy, setAuthBusy] = useState(false);
   const [authError, setAuthError] = useState('');
@@ -172,9 +173,16 @@ export default function App() {
   useEffect(() => {
     const loadSession = async () => {
       try {
-        const response = await fetch(apiUrl('/api/auth/me'), { credentials: 'include' });
-        if (response.ok && (response.headers.get('content-type') ?? '').includes('application/json')) {
-          const payload = await readApiJson(response);
+        const [meRes, healthRes] = await Promise.all([
+          fetch(apiUrl('/api/auth/me'), { credentials: 'include' }),
+          fetch(apiUrl('/api/health')).catch(() => null),
+        ]);
+        if (healthRes?.ok && (healthRes.headers.get('content-type') ?? '').includes('application/json')) {
+          const healthPayload = await healthRes.json() as { mode?: string };
+          if (healthPayload.mode === 'preview-memory') setPreviewMode(true);
+        }
+        if (meRes.ok && (meRes.headers.get('content-type') ?? '').includes('application/json')) {
+          const payload = await readApiJson(meRes);
           setAccount(payload.data as Account);
           const invoiceResponse = await fetch(apiUrl('/api/invoices'), { credentials: 'include' });
           const invoicePayload = await readApiJson(invoiceResponse);
@@ -230,6 +238,31 @@ export default function App() {
       }
     } catch (error) {
       setAuthError(error instanceof Error ? error.message : 'Could not sign in.');
+    } finally {
+      setAuthBusy(false);
+    }
+  };
+
+  const handleDemoSignIn = async () => {
+    setAuthBusy(true);
+    setAuthError('');
+    try {
+      const response = await fetch(apiUrl('/api/auth/login'), {
+        method: 'POST',
+        credentials: 'include',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          email: 'demo@finsight.app',
+          password: 'FinSightDemo2026!',
+        }),
+      });
+      const payload = await readApiJson(response);
+      if (!response.ok) throw new Error(String(payload.message ?? 'Demo sign in failed.'));
+      setAccount(payload.data as Account);
+      setApiError('');
+      await refreshInvoices();
+    } catch (error) {
+      setAuthError(error instanceof Error ? error.message : 'Could not sign in to demo workspace.');
     } finally {
       setAuthBusy(false);
     }
@@ -492,6 +525,11 @@ export default function App() {
           {authError && <div className="alert error-alert" role="alert">{authError}</div>}
           {apiError && <div className="alert error-alert" role="alert">{apiError}</div>}
           <button className="primary-btn auth-submit" type="submit" disabled={authBusy}>{authBusy ? 'Please wait…' : authMode === 'register' ? 'Create workspace' : 'Sign in'}</button>
+          {previewMode && (
+            <button className="ghost-btn auth-submit" type="button" disabled={authBusy} onClick={() => void handleDemoSignIn()}>
+              Explore live demo workspace (sample Arabic &amp; English data)
+            </button>
+          )}
           <p className="auth-switch">
             {authMode === 'register' ? 'Already have an account?' : 'New to FinSight?'}{' '}
             <button type="button" className="text-btn" onClick={() => { setAuthError(''); setAuthMode(authMode === 'register' ? 'login' : 'register'); }}>
