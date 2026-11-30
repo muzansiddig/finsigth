@@ -184,7 +184,12 @@ export default function App() {
         } else if (response.status === 404 && !(response.headers.get('content-type') ?? '').includes('application/json')) {
           setApiError('Backend API is not connected to this deployment yet. Configure VITE_API_URL or run FinSight locally.');
         } else if (response.status !== 401) {
-          throw new Error(`Could not check sign-in status (HTTP ${response.status}).`);
+          let detail = `Could not check sign-in status (HTTP ${response.status}).`;
+          if ((response.headers.get('content-type') ?? '').includes('application/json')) {
+            const errPayload = await response.json() as { message?: string };
+            if (errPayload.message) detail = errPayload.message;
+          }
+          throw new Error(detail);
         }
       } catch (error) {
         setApiError(error instanceof Error ? error.message : 'Could not connect to the FinSight API.');

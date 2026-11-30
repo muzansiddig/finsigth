@@ -124,11 +124,21 @@ export function createApp(options: {
   const documentQueue = options.documentQueue ?? new DocumentProcessingQueue();
   const authRateLimiter = options.authRateLimiter ?? new SlidingWindowRateLimiter(60, 60_000);
   const sessionSecret = validateSessionSecret(options.sessionSecret ?? process.env.SESSION_SECRET);
-  const allowedOrigins = new Set(options.allowedOrigins ?? [
+  const defaultOrigins = [
     process.env.WEB_ORIGIN ?? 'http://localhost:5173',
     'http://127.0.0.1:5173',
-  ]);
-  const secureCookies = options.secureCookies ?? process.env.NODE_ENV === 'production';
+    ...(process.env.VERCEL_URL ? [`https://${process.env.VERCEL_URL}`] : []),
+    ...(process.env.VERCEL_PROJECT_PRODUCTION_URL ? [`https://${process.env.VERCEL_PROJECT_PRODUCTION_URL}`] : []),
+    ...(process.env.VERCEL_BRANCH_URL ? [`https://${process.env.VERCEL_BRANCH_URL}`] : []),
+  ];
+  const allowedOrigins = new Set(options.allowedOrigins ?? defaultOrigins);
+  const isOriginAllowed = (origin: string | undefined, host?: string) => {
+    if (!origin) return true;
+    if (allowedOrigins.has(origin)) return true;
+    if (process.env.VERCEL && host && origin === `https://${host}`) return true;
+    return false;
+  };
+  const secureCookies = options.secureCookies ?? (process.env.NODE_ENV === 'production' || Boolean(process.env.VERCEL));
   const upload = multer({
     storage: multer.memoryStorage(),
     limits: { fileSize: MAX_DOCUMENT_BYTES, files: 1 },
@@ -144,7 +154,7 @@ export function createApp(options: {
   app.use(cors({
     credentials: true,
     origin(origin, callback) {
-      if (!origin || allowedOrigins.has(origin)) {
+      if (isOriginAllowed(origin)) {
         callback(null, origin ?? false);
         return;
       }
@@ -155,7 +165,7 @@ export function createApp(options: {
 
   app.use((req, res, next) => {
     const origin = req.get('origin');
-    if (origin && !allowedOrigins.has(origin)) {
+    if (origin && !isOriginAllowed(origin, req.get('host'))) {
       return res.status(403).json({ ok: false, message: 'Origin is not allowed.' });
     }
     return next();

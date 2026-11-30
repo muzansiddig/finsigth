@@ -1,10 +1,19 @@
 {
   "$schema": "https://openapi.vercel.sh/vercel.json",
-  "framework": "vite",
-  "installCommand": "npm --prefix apps/web install",
-  "buildCommand": "npm --prefix apps/web run build",
+  "installCommand": "npm --prefix apps/api install && npm --prefix apps/web install",
+  "buildCommand": "node scripts/vercel-build.mjs",
   "outputDirectory": "apps/web/dist",
+  "functions": {
+    "api/index.mjs": {
+      "maxDuration": 60,
+      "includeFiles": "apps/api/dist/**"
+    }
+  },
   "rewrites": [
+    {
+      "source": "/api/(.*)",
+      "destination": "/api/index"
+    },
     {
       "source": "/((?!assets/|api/).*)",
       "destination": "/index.html"
