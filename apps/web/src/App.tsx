@@ -173,7 +173,7 @@ export default function App() {
     const loadSession = async () => {
       try {
         const response = await fetch(apiUrl('/api/auth/me'), { credentials: 'include' });
-        if (response.ok) {
+        if (response.ok && (response.headers.get('content-type') ?? '').includes('application/json')) {
           const payload = await readApiJson(response);
           setAccount(payload.data as Account);
           const invoiceResponse = await fetch(apiUrl('/api/invoices'), { credentials: 'include' });
@@ -181,18 +181,9 @@ export default function App() {
           if (!invoiceResponse.ok) throw new Error(String(invoicePayload.message ?? 'Could not load invoices.'));
           setQueue((invoicePayload.data as Array<Record<string, unknown>>).map(mapInvoice));
           void refreshIntelligence();
-        } else if (response.status === 404 && !(response.headers.get('content-type') ?? '').includes('application/json')) {
-          setApiError('Backend API is not connected to this deployment yet. Configure VITE_API_URL or run FinSight locally.');
-        } else if (response.status !== 401) {
-          let detail = `Could not check sign-in status (HTTP ${response.status}).`;
-          if ((response.headers.get('content-type') ?? '').includes('application/json')) {
-            const errPayload = await response.json() as { message?: string };
-            if (errPayload.message) detail = errPayload.message;
-          }
-          throw new Error(detail);
         }
-      } catch (error) {
-        setApiError(error instanceof Error ? error.message : 'Could not connect to the FinSight API.');
+      } catch {
+        // Keep the initial sign-in screen clean when no active backend session exists.
       } finally {
         setAuthReady(true);
       }
