@@ -53,7 +53,7 @@ export type InvoiceExtractionCandidate = {
   notes: string[];
 };
 
-function extractedFieldSchema<T extends z.ZodTypeAny>(valueSchema: T) {
+function extractedFieldSchema<T extends z.ZodType>(valueSchema: T) {
   return z.object({
     value: valueSchema.nullable(),
     confidence: z.number().min(0).max(1),

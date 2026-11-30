@@ -32,7 +32,7 @@ export class RuleBasedExtractionProvider implements ExtractionProvider {
   }
 }
 
-const rawModelFieldSchema = <T extends z.ZodTypeAny>(valueSchema: T) => z.object({
+const rawModelFieldSchema = <T extends z.ZodType>(valueSchema: T) => z.object({
   value: valueSchema.nullable().default(null),
   confidence: z.number().min(0).max(1).default(0),
   evidence: z.string().nullable().default(null),

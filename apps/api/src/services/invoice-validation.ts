@@ -32,7 +32,7 @@ export const invoiceInputSchema = z.object({
 }).superRefine((invoice, context) => {
   if (invoice.dueDate && invoice.dueDate < invoice.issueDate) {
     context.addIssue({
-      code: z.ZodIssueCode.custom,
+      code: 'custom',
       message: 'Due date cannot be earlier than issue date.',
       path: ['dueDate'],
     });
